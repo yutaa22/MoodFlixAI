@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+dataset/*.csv
+assets/tmdb_cache.json
+assets/posters/
+.streamlit/secrets.toml
+.DS_Store
