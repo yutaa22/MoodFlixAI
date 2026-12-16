@@ -1,194 +1,156 @@
 """LLM Responder module for MoodFlix AI.
 
-This module calls the OpenRouter API using the OpenAI SDK to generate a overall recommendation
-summary and tailored justifications ("why recommended") for every recommended movie.
-Includes a local template-based text generator fallback.
+Generates an executive summary and movie-specific explanations connecting each
+recommendation to the user's mood and intent, with a warm local template fallback.
 """
 
 import json
 import logging
-import re
-from typing import Dict, Any, List
+from typing import Any, Dict, List, Optional
 import pandas as pd
-from openai import OpenAI
 
-import config
+from .llm_client import OpenRouterJSONClient
 from .prompts import RESPONDER_SYSTEM_PROMPT, RESPONDER_USER_TEMPLATE
 
 logger = logging.getLogger(__name__)
 
 
 class MovieResponder:
-    """Uses LLM (OpenRouter) or local heuristics to explain recommendation choices."""
+    """Uses OpenRouter LLM or local templates to explain recommendation choices."""
 
-    def __init__(self) -> None:
-        self.api_key = config.OPENROUTER_API_KEY.strip() if config.OPENROUTER_API_KEY else ""
-        self.model = config.DEFAULT_LLM_MODEL
-        
-        # Initialize OpenAI client if key exists
-        if self.api_key and self.api_key != "your_openrouter_api_key_here":
-            self.client = OpenAI(
-                base_url=config.OPENROUTER_BASE_URL,
-                api_key=self.api_key
+    def __init__(self, llm_client: Optional[OpenRouterJSONClient] = None) -> None:
+        self.llm = llm_client or OpenRouterJSONClient()
+        if not self.llm.is_available:
+            logger.warning(
+                "No OpenRouter API key detected. LLM Responder will use local template explanations."
             )
-        else:
-            self.client = None
-            logger.warning("No OpenRouter API key detected. LLM Responder will fall back to Heuristic Template-Based Explanations.")
-
-    def _parse_json_robustly(self, text: str) -> Dict[str, Any]:
-        """Extracts and parses JSON from LLM output, handling markdown blocks."""
-        clean_text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.MULTILINE)
-        clean_text = re.sub(r"\s*```$", "", clean_text, flags=re.MULTILINE)
-        clean_text = clean_text.strip()
-        
-        start_idx = clean_text.find("{")
-        end_idx = clean_text.rfind("}")
-        
-        if start_idx != -1 and end_idx != -1:
-            clean_text = clean_text[start_idx : end_idx + 1]
-            
-        return json.loads(clean_text)
 
     def _heuristic_respond(
         self,
         user_query: str,
         planner_intent: str,
-        movies: List[Dict[str, Any]]
+        movies: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
-        """Local template-based explanation generator in case LLM is unavailable.
+        """Generate natural, metadata-aware explanations when LLM is unavailable."""
+        logger.info("Executing local heuristic explanation generator...")
 
-        Args:
-            user_query: User's search query.
-            planner_intent: Planner's mapped intent.
-            movies: List of retrieved movie dictionaries.
-
-        Returns:
-            A dictionary matching the structured responder schema.
-        """
-        logger.info("Executing Heuristic Explanation Generator fallback...")
-        
-        # Overall Summary fallback
         overall_summary = (
-            f"Based on your mood query '{user_query}', I scanned the TMDB database for films matching "
-            f"your intent to '{planner_intent}'. Here are the top matches, ranked by a combination of "
-            f"textual relevance, ratings, and genre alignment."
+            f"Curated around your request — \"{user_query}\" — these films align with your goal to "
+            f"{planner_intent}. Each selection balances thematic relevance, audience acclaim, and genre tone."
         )
-        
-        explanations = {}
+
+        explanations: Dict[str, str] = {}
         for movie in movies:
-            title = movie.get("title", "Unknown Movie")
-            genres = ", ".join(movie.get("parsed_genres", []))
-            rating = movie.get("vote_average", 0.0)
-            confidence = movie.get("confidence_score", 0.0)
-            similarity = movie.get("similarity_score", 0.0)
-            
-            # Formulate structural justification
-            reason_parts = []
-            if similarity > 0.15:
-                reason_parts.append("its storyline and description strongly resonate with your request")
-            if movie.get("genre_match_score", 0.0) > 0.5:
-                reason_parts.append(f"it aligns with your desired genres ({genres})")
+            title = str(movie.get("title", "Unknown Movie"))
+            genres = movie.get("parsed_genres", [])
+            genre_str = ", ".join(genres[:3]) if isinstance(genres, list) and genres else "its genre blend"
+            rating = float(movie.get("vote_average", 0.0) or 0.0)
+            director = str(movie.get("director", "") or "").strip()
+            cast = movie.get("parsed_cast", [])
+            lead_cast = ", ".join(cast[:2]) if isinstance(cast, list) and cast else ""
+            similarity = float(movie.get("similarity_score", 0.0) or 0.0)
+            genre_score = float(movie.get("genre_match_score", 0.0) or 0.0)
+
+            clauses: List[str] = []
+            if genre_score >= 0.5:
+                clauses.append(f"its {genre_str} sensibility matches the atmosphere you're seeking")
+            if similarity >= 0.08:
+                clauses.append("its narrative themes directly echo the mood and keywords in your prompt")
             if rating >= 7.5:
-                reason_parts.append(f"it is a critically acclaimed title with an average rating of {rating}/10")
-            elif movie.get("popularity", 0) > 100:
-                reason_parts.append("it is a highly popular, widely appreciated favorite")
-            
-            # Combine parts
-            if reason_parts:
-                if len(reason_parts) > 1:
-                    reasons = f"{', '.join(reason_parts[:-1])}, and because {reason_parts[-1]}"
+                clauses.append(f"it carries strong critical and audience acclaim ({rating:.1f}/10)")
+            elif rating >= 6.5:
+                clauses.append(f"it delivers reliable crowd-pleasing craft ({rating:.1f}/10)")
+
+            craft_bits: List[str] = []
+            if director:
+                craft_bits.append(f"directed by {director}")
+            if lead_cast:
+                craft_bits.append(f"featuring {lead_cast}")
+            craft_note = f" ({', '.join(craft_bits)})" if craft_bits else ""
+
+            if clauses:
+                if len(clauses) > 1:
+                    joined = f"{', '.join(clauses[:-1])}, and {clauses[-1]}"
                 else:
-                    reasons = reason_parts[0]
-                justification = f"This movie ranks highly (Confidence: {confidence}%) because {reasons}."
+                    joined = clauses[0]
+                text = f"Selected{craft_note} because {joined}."
             else:
-                justification = f"This title aligns well with your preferences, showing solid ratings ({rating}/10) and genre compatibility."
-                
-            explanations[title] = justification
+                text = f"Recommended{craft_note} as a strong {genre_str} fit for your viewing mood."
+
+            explanations[title] = text
 
         return {
             "overall_summary": overall_summary,
-            "explanations": explanations
+            "explanations": explanations,
+            "source": "heuristic",
+            "model_used": "Local Editorial Engine",
         }
 
     def generate_explanations(
         self,
         user_query: str,
         planner_intent: str,
-        movies_df: pd.DataFrame
+        movies_df: pd.DataFrame,
     ) -> Dict[str, Any]:
-        """Generates explanations for recommended movies.
-
-        Args:
-            user_query: User search query.
-            planner_intent: Mapped query intent.
-            movies_df: DataFrame containing the top movies.
-
-        Returns:
-            Dictionary containing overall summary and movie-specific explanations.
-        """
-        # Convert df to dictionary records
+        """Generate overall summary and tailored explanations for recommended movies."""
         if movies_df.empty:
             return {
-                "overall_summary": "No movies found matching your criteria. Try adjusting your filters.",
-                "explanations": {}
+                "overall_summary": "No titles matched that exact filter combination. Try loosening the rating or genre constraints.",
+                "explanations": {},
+                "source": "heuristic",
+                "model_used": "Local Editorial Engine",
             }
-            
+
         movies = movies_df.to_dict(orient="records")
-        
-        # If client not initialized, use heuristics
-        if not self.client:
+        if not self.llm.is_available:
             return self._heuristic_respond(user_query, planner_intent, movies)
 
         try:
-            logger.info("Calling OpenRouter LLM Responder...")
-            
-            # Build clean list of movies for LLM context to avoid exceeding token limits
             movies_context = []
             for m in movies:
-                movies_context.append({
-                    "title": m.get("title"),
-                    "genres": m.get("parsed_genres", []),
-                    "vote_average": m.get("vote_average"),
-                    "popularity": m.get("popularity"),
-                    "overview": m.get("overview"),
-                    "confidence_score": m.get("confidence_score")
-                })
-                
-            movies_data_str = json.dumps(movies_context, indent=2)
+                overview = str(m.get("overview") or "")
+                if len(overview) > 260:
+                    overview = overview[:257].rstrip() + "..."
+                movies_context.append(
+                    {
+                        "title": m.get("title"),
+                        "release_year": m.get("release_year"),
+                        "genres": m.get("parsed_genres", []),
+                        "director": m.get("director", ""),
+                        "cast": (m.get("parsed_cast") or [])[:3],
+                        "vote_average": m.get("vote_average"),
+                        "overview": overview,
+                    }
+                )
+
             user_prompt = RESPONDER_USER_TEMPLATE.format(
                 user_query=user_query,
                 planner_intent=planner_intent,
-                movies_data=movies_data_str
+                movies_data=json.dumps(movies_context, indent=2),
             )
-            
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": RESPONDER_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt}
-                ],
-                temperature=0.3,
-                response_format={"type": "json_object"}
+
+            parsed_response, used_model = self.llm.complete_json(
+                system_prompt=RESPONDER_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                temperature=0.35,
+                max_tokens=2200,
             )
-            
-            response_text = response.choices[0].message.content
-            if not response_text:
-                raise ValueError("Received empty response from OpenRouter.")
-                
-            logger.debug(f"Responder LLM Response: {response_text}")
-            parsed_response = self._parse_json_robustly(response_text)
-            
-            # Double check all recommended movie titles exist in explanations
-            # If any are missing, fill them in using local heuristic fallback
-            explanations = parsed_response.setdefault("explanations", {})
-            for m in movies:
-                title = m["title"]
-                if title not in explanations:
-                    fallback_single = self._heuristic_respond(user_query, planner_intent, [m])
-                    explanations[title] = fallback_single["explanations"][title]
-                    
-            return parsed_response
-            
-        except Exception as e:
-            logger.error(f"Error calling OpenRouter LLM Responder: {e}. Falling back to Heuristics.")
+
+            raw_explanations = parsed_response.get("explanations", {})
+            if not isinstance(raw_explanations, dict):
+                raw_explanations = {}
+
+            overall_summary = str(parsed_response.get("overall_summary") or "").strip()
+            if not overall_summary:
+                overall_summary = self._heuristic_respond(user_query, planner_intent, movies)["overall_summary"]
+
+            return {
+                "overall_summary": overall_summary,
+                "explanations": raw_explanations,
+                "source": "openrouter",
+                "model_used": used_model,
+            }
+
+        except Exception as exc:
+            logger.warning("OpenRouter Responder unavailable (%s). Falling back to templates.", exc)
             return self._heuristic_respond(user_query, planner_intent, movies)

@@ -1,619 +1,278 @@
 """TMDB API integration client for MoodFlix AI.
 
-This module fetches:
-- Movie runtime
-- Trailer links
-- Backdrop information
-- General TMDB metadata
-
-Poster functionality has intentionally been removed.
+Fetches movie runtime, official YouTube trailer links, poster art, and backdrop art
+with thread-safe local JSON caching and local disk poster asset lookup.
 """
 
+import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+from pathlib import Path
+import re
+import threading
 import urllib.parse
-
-from typing import Dict, Any, Optional
-
+from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 import config
 
-
 logger = logging.getLogger(__name__)
 
 
+def _slugify_title(title: str) -> str:
+    """Create a filename slug matching existing assets/posters convention."""
+    return re.sub(r"[^a-z0-9]", "_", title.strip().lower())
+
+
 class TMDBApiClient:
-    """Client for TMDB API interactions with local caching."""
+    """Thread-safe client for TMDB API interactions with local caching."""
 
-    def __init__(
-        self,
-        api_key: str = config.TMDB_API_KEY
-    ) -> None:
+    def __init__(self, api_key: str = config.TMDB_API_KEY) -> None:
+        self.api_key = api_key.strip() if api_key else ""
+        self.base_url = config.TMDB_BASE_URL.rstrip("/")
+        self.cache_file = config.ASSETS_DIR / "tmdb_cache.json"
+        self.posters_dir = config.ASSETS_DIR / "posters"
+        self._lock = threading.Lock()
+        self.cache: Dict[str, Dict[str, Any]] = self._load_cache()
+        self._b64_cache: Dict[str, str] = {}
 
-        self.api_key = (
-            api_key.strip()
-            if api_key
-            else ""
-        )
+    def _has_valid_key(self) -> bool:
+        return bool(self.api_key and self.api_key != "your_tmdb_api_key_here")
 
-        self.base_url = (
-            config.TMDB_BASE_URL
-            .rstrip("/")
-        )
-
-        self.cache_file = (
-            config.ASSETS_DIR
-            / "tmdb_cache.json"
-        )
-
-        self.cache = (
-            self._load_cache()
-        )
-
-
-    # =====================================================
-    # CACHE
-    # =====================================================
-
-    def _load_cache(
-        self
-    ) -> Dict[str, Dict[str, Any]]:
-        """Load TMDB metadata cache."""
-
+    def _load_cache(self) -> Dict[str, Dict[str, Any]]:
+        """Load TMDB metadata cache from disk."""
         if self.cache_file.exists():
-
             try:
-
-                with open(
-                    self.cache_file,
-                    "r",
-                    encoding="utf-8"
-                ) as f:
-
+                with open(self.cache_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-
-                    if isinstance(
-                        data,
-                        dict
-                    ):
-
+                    if isinstance(data, dict):
                         return data
-
-            except Exception as e:
-
-                logger.warning(
-                    f"Failed to read TMDB cache: {e}"
-                )
-
+            except Exception as exc:
+                logger.warning("Failed to read TMDB cache: %s", exc)
         return {}
 
-
     def _save_cache(self) -> None:
-        """Save TMDB metadata cache."""
+        """Persist TMDB metadata cache to disk safely."""
+        with self._lock:
+            try:
+                self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.cache_file, "w", encoding="utf-8") as f:
+                    json.dump(self.cache, f, ensure_ascii=False, indent=2)
+            except Exception as exc:
+                logger.warning("Failed to save TMDB cache: %s", exc)
 
+    def _file_to_data_uri(self, path: Path) -> str:
+        """Read a verified local image file into a base64 data URI."""
+        key = str(path)
+        if key in self._b64_cache:
+            return self._b64_cache[key]
         try:
+            raw = path.read_bytes()
+            # Reject HTML error pages / corrupt placeholders saved with .jpg extension
+            if raw.startswith(b"\xff\xd8\xff"):
+                mime = "image/jpeg"
+            elif raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                mime = "image/png"
+            elif raw.startswith(b"RIFF") and b"WEBP" in raw[:16]:
+                mime = "image/webp"
+            else:
+                return ""
+            encoded = base64.b64encode(raw).decode("ascii")
+            uri = f"data:{mime};base64,{encoded}"
+            self._b64_cache[key] = uri
+            return uri
+        except Exception:
+            return ""
 
-            self.cache_file.parent.mkdir(
-                parents=True,
-                exist_ok=True
-            )
-
-            with open(
-                self.cache_file,
-                "w",
-                encoding="utf-8"
-            ) as f:
-
-                json.dump(
-                    self.cache,
-                    f,
-                    ensure_ascii=False,
-                    indent=2
-                )
-
-        except Exception as e:
-
-            logger.warning(
-                f"Failed to save TMDB cache: {e}"
-            )
-
-
-    # =====================================================
-    # FALLBACK
-    # =====================================================
+    def get_local_poster_uri(self, title: str, release_year: Optional[str] = None) -> str:
+        """Return a data URI if a matching poster exists in assets/posters."""
+        if not self.posters_dir.exists():
+            return ""
+        slug = _slugify_title(title)
+        candidates: List[Path] = []
+        if release_year and str(release_year).isdigit():
+            candidates.append(self.posters_dir / f"{slug}_{release_year}.jpg")
+        candidates.extend(sorted(self.posters_dir.glob(f"{slug}_[0-9][0-9][0-9][0-9].jpg")))
+        for path in candidates:
+            if path.is_file():
+                uri = self._file_to_data_uri(path)
+                if uri:
+                    return uri
+        return ""
 
     def _get_fallback_metadata(
         self,
         title: str,
-        release_year: Optional[str] = None
+        release_year: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Return safe fallback metadata.
-
-        No poster URL is generated.
-        """
-
-        escaped_title = (
-            urllib.parse.quote_plus(
-                title
-            )
+        """Return safe fallback metadata with YouTube trailer search URL."""
+        escaped_title = urllib.parse.quote_plus(
+            f"{title} {release_year}".strip() if release_year else title
         )
-
-
-        trailer_url = (
-            "https://www.youtube.com/results"
-            f"?search_query="
-            f"{escaped_title}"
-            "+official+trailer"
-        )
-
-
+        trailer_url = f"https://www.youtube.com/results?search_query={escaped_title}+official+trailer"
         return {
+            "poster_url": "",
             "backdrop_url": "",
             "trailer_url": trailer_url,
             "runtime": None,
-            "api_source": "fallback"
+            "api_source": "fallback",
         }
-
-
-    # =====================================================
-    # SEARCH MOVIE
-    # =====================================================
 
     def _search_movie(
         self,
         title: str,
-        release_year: Optional[str] = None
+        release_year: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Search TMDB for a movie."""
-
-        search_url = (
-            f"{self.base_url}/search/movie"
-        )
-
-
-        params = {
+        """Search TMDB for a movie by title and optional year."""
+        params: Dict[str, Any] = {
             "api_key": self.api_key,
             "query": title,
             "language": "en-US",
-            "include_adult": False
+            "include_adult": False,
         }
-
-
         if release_year:
-
             params["year"] = release_year
 
-
         try:
-
             response = requests.get(
-                search_url,
+                f"{self.base_url}/search/movie",
                 params=params,
-                timeout=10,
-                headers={
-                    "User-Agent":
-                        "MoodFlixAI/1.0"
-                }
+                timeout=5,
+                headers={"User-Agent": "MoodFlixAI/2.0"},
             )
-
-
             response.raise_for_status()
-
-
-            data = response.json()
-
-
-            results = data.get(
-                "results",
-                []
-            )
-
-
+            results = response.json().get("results", [])
             if not results:
-
-                logger.warning(
-                    f"No TMDB results for '{title}'"
-                )
-
                 return None
 
-
-            title_lower = (
-                title
-                .strip()
-                .lower()
-            )
-
-
-            # Prefer exact title match.
+            title_lower = title.strip().lower()
             exact_matches = [
-
-                movie
-
-                for movie in results
-
-                if str(
-                    movie.get(
-                        "title",
-                        ""
-                    )
-                )
-                .strip()
-                .lower()
-                == title_lower
+                m for m in results if str(m.get("title", "")).strip().lower() == title_lower
             ]
-
-
-            if exact_matches:
-
-                return exact_matches[0]
-
-
-            return results[0]
-
-
-        except requests.exceptions.HTTPError as e:
-
-            logger.error(
-                f"TMDB HTTP error for "
-                f"'{title}': {e}"
-            )
-
+            return exact_matches[0] if exact_matches else results[0]
+        except Exception as exc:
+            logger.debug("TMDB search error for '%s': %s", title, exc)
             return None
-
-
-        except requests.exceptions.RequestException as e:
-
-            logger.error(
-                f"TMDB connection error for "
-                f"'{title}': {e}"
-            )
-
-            return None
-
-
-        except Exception as e:
-
-            logger.error(
-                f"TMDB search error for "
-                f"'{title}': {e}"
-            )
-
-            return None
-
-
-    # =====================================================
-    # MAIN METADATA FUNCTION
-    # =====================================================
 
     def fetch_movie_metadata(
         self,
         title: str,
-        release_year: Optional[str] = None
+        release_year: Optional[str] = None,
+        persist_cache: bool = True,
     ) -> Dict[str, Any]:
-        """Fetch TMDB runtime, trailer and metadata.
+        """Fetch TMDB poster, backdrop, runtime, and YouTube trailer for a movie."""
+        cache_key = f"{title.lower().strip()}_{release_year or ''}"
+        local_poster_uri = self.get_local_poster_uri(title, release_year)
 
-        Poster processing has been removed.
-        """
+        with self._lock:
+            cached = self.cache.get(cache_key)
+        if cached and (cached.get("api_source") == "tmdb" or not self._has_valid_key()):
+            result = dict(cached)
+            if local_poster_uri:
+                result["local_poster_uri"] = local_poster_uri
+            return result
 
-        cache_key = (
-            f"{title.lower().strip()}_"
-            f"{release_year or ''}"
-        )
-
-
-        # =================================================
-        # CACHE
-        # =================================================
-
-        if cache_key in self.cache:
-
-            cached_data = (
-                self.cache[cache_key]
-            )
-
-
-            # Return cached TMDB data.
-            if (
-                cached_data.get(
-                    "api_source"
-                )
-                == "tmdb"
-            ):
-
-                return cached_data
-
-
-            # Return fallback when API key
-            # is unavailable.
-            if (
-                not self.api_key
-                or self.api_key
-                == "your_tmdb_api_key_here"
-            ):
-
-                return cached_data
-
-
-        # =================================================
-        # NO API KEY
-        # =================================================
-
-        if (
-            not self.api_key
-            or self.api_key
-            == "your_tmdb_api_key_here"
-        ):
-
-            logger.warning(
-                "TMDB API key is missing. "
-                f"Using fallback for '{title}'."
-            )
-
-
-            fallback = (
-                self._get_fallback_metadata(
-                    title,
-                    release_year
-                )
-            )
-
-
-            self.cache[cache_key] = (
-                fallback
-            )
-
-
-            self._save_cache()
-
-
+        if not self._has_valid_key():
+            fallback = self._get_fallback_metadata(title, release_year)
+            with self._lock:
+                self.cache[cache_key] = fallback
+            if persist_cache:
+                self._save_cache()
+            if local_poster_uri:
+                fallback["local_poster_uri"] = local_poster_uri
             return fallback
 
-
-        # =================================================
-        # SEARCH TMDB
-        # =================================================
-
         try:
-
-            logger.info(
-                f"Searching TMDB: "
-                f"{title} "
-                f"({release_year or 'N/A'})"
-            )
-
-
-            movie = self._search_movie(
-                title,
-                release_year
-            )
-
-
-            if not movie:
-
-                fallback = (
-                    self._get_fallback_metadata(
-                        title,
-                        release_year
-                    )
-                )
-
-
-                self.cache[cache_key] = (
-                    fallback
-                )
-
-
-                self._save_cache()
-
-
+            movie = self._search_movie(title, release_year)
+            if not movie or not movie.get("id"):
+                fallback = self._get_fallback_metadata(title, release_year)
+                with self._lock:
+                    self.cache[cache_key] = fallback
+                if persist_cache:
+                    self._save_cache()
+                if local_poster_uri:
+                    fallback["local_poster_uri"] = local_poster_uri
                 return fallback
 
-
-            movie_id = movie.get(
-                "id"
+            movie_id = movie["id"]
+            details_resp = requests.get(
+                f"{self.base_url}/movie/{movie_id}",
+                params={"api_key": self.api_key, "language": "en-US"},
+                timeout=5,
+                headers={"User-Agent": "MoodFlixAI/2.0"},
             )
+            details_resp.raise_for_status()
+            details = details_resp.json()
 
+            poster_path = details.get("poster_path") or movie.get("poster_path")
+            backdrop_path = details.get("backdrop_path") or movie.get("backdrop_path")
+            poster_url = f"{config.TMDB_IMAGE_BASE_URL}{poster_path}" if poster_path else ""
+            backdrop_url = f"https://image.tmdb.org/t/p/w1280{backdrop_path}" if backdrop_path else ""
 
-            if not movie_id:
-
-                return (
-                    self._get_fallback_metadata(
-                        title,
-                        release_year
-                    )
-                )
-
-
-            # =================================================
-            # MOVIE DETAILS
-            # =================================================
-
-            details_url = (
-                f"{self.base_url}/movie/"
-                f"{movie_id}"
-            )
-
-
-            details_response = requests.get(
-                details_url,
-
-                params={
-                    "api_key": self.api_key,
-                    "language": "en-US"
-                },
-
-                timeout=10,
-
-                headers={
-                    "User-Agent":
-                        "MoodFlixAI/1.0"
-                }
-            )
-
-
-            details_response.raise_for_status()
-
-
-            details = (
-                details_response.json()
-            )
-
-
-            # =================================================
-            # BACKDROP
-            # =================================================
-
-            backdrop_path = (
-                details.get(
-                    "backdrop_path"
-                )
-            )
-
-
-            if backdrop_path:
-
-                backdrop_url = (
-                    "https://image.tmdb.org/t/p/"
-                    f"w1280{backdrop_path}"
-                )
-
-            else:
-
-                backdrop_url = ""
-
-
-            # =================================================
-            # TRAILER
-            # =================================================
-
-            trailer_url = (
-                "https://www.youtube.com/results"
-                "?search_query="
-                f"{urllib.parse.quote_plus(title)}"
-                "+official+trailer"
-            )
-
-
+            trailer_url = self._get_fallback_metadata(title, release_year)["trailer_url"]
             try:
-
-                videos_url = (
-                    f"{self.base_url}/movie/"
-                    f"{movie_id}/videos"
+                videos_resp = requests.get(
+                    f"{self.base_url}/movie/{movie_id}/videos",
+                    params={"api_key": self.api_key, "language": "en-US"},
+                    timeout=5,
+                    headers={"User-Agent": "MoodFlixAI/2.0"},
                 )
-
-
-                videos_response = requests.get(
-                    videos_url,
-
-                    params={
-                        "api_key": self.api_key,
-                        "language": "en-US"
-                    },
-
-                    timeout=10,
-
-                    headers={
-                        "User-Agent":
-                            "MoodFlixAI/1.0"
-                    }
-                )
-
-
-                videos_response.raise_for_status()
-
-
-                videos = (
-                    videos_response
-                    .json()
-                    .get(
-                        "results",
-                        []
-                    )
-                )
-
-
-                # Prefer official YouTube trailers.
-                for video in videos:
-
-                    if (
-                        video.get("site")
-                        == "YouTube"
-
-                        and video.get("type")
-                        == "Trailer"
-
-                        and video.get("key")
-                    ):
-
-                        trailer_url = (
-                            "https://www.youtube.com/watch?v="
-                            f"{video['key']}"
-                        )
-
-                        break
-
-
-            except Exception as e:
-
-                logger.warning(
-                    f"Could not fetch trailer "
-                    f"for '{title}': {e}"
-                )
-
-
-            # =================================================
-            # FINAL METADATA
-            # =================================================
+                videos_resp.raise_for_status()
+                videos = videos_resp.json().get("results", [])
+                # Prefer official trailers, then any YouTube trailer/teaser
+                yt_videos = [v for v in videos if v.get("site") == "YouTube" and v.get("key")]
+                trailers = [v for v in yt_videos if v.get("type") == "Trailer"]
+                chosen = trailers[0] if trailers else (yt_videos[0] if yt_videos else None)
+                if chosen:
+                    trailer_url = f"https://www.youtube.com/watch?v={chosen['key']}"
+            except Exception as exc:
+                logger.debug("Trailer fetch skipped for '%s': %s", title, exc)
 
             metadata = {
-
-                "backdrop_url":
-                    backdrop_url,
-
-                "trailer_url":
-                    trailer_url,
-
-                "runtime":
-                    details.get(
-                        "runtime"
-                    ),
-
-                "api_source":
-                    "tmdb"
+                "poster_url": poster_url,
+                "backdrop_url": backdrop_url,
+                "trailer_url": trailer_url,
+                "runtime": details.get("runtime"),
+                "api_source": "tmdb",
             }
+            with self._lock:
+                self.cache[cache_key] = metadata
+            if persist_cache:
+                self._save_cache()
 
+            result = dict(metadata)
+            if local_poster_uri:
+                result["local_poster_uri"] = local_poster_uri
+            return result
 
-            # Save cache.
-            self.cache[cache_key] = (
-                metadata
-            )
+        except Exception as exc:
+            logger.warning("TMDB enrichment fallback for '%s': %s", title, exc)
+            fallback = self._get_fallback_metadata(title, release_year)
+            if local_poster_uri:
+                fallback["local_poster_uri"] = local_poster_uri
+            return fallback
 
+    def fetch_batch_metadata(
+        self,
+        items: List[Tuple[str, Optional[str]]],
+        max_workers: int = 6,
+    ) -> Dict[Tuple[str, Optional[str]], Dict[str, Any]]:
+        """Enrich multiple `(title, release_year)` tuples concurrently and save cache once."""
+        if not items:
+            return {}
 
-            self._save_cache()
+        results: Dict[Tuple[str, Optional[str]], Dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as executor:
+            future_map = {
+                executor.submit(self.fetch_movie_metadata, title, year, False): (title, year)
+                for title, year in items
+            }
+            for future, key in future_map.items():
+                try:
+                    results[key] = future.result(timeout=12)
+                except Exception:
+                    results[key] = self._get_fallback_metadata(key[0], key[1])
 
-
-            logger.info(
-                f"TMDB metadata loaded: "
-                f"{title}"
-            )
-
-
-            return metadata
-
-
-        except Exception as e:
-
-            logger.error(
-                f"TMDB metadata error "
-                f"for '{title}': {e}"
-            )
-
-
-            return (
-                self._get_fallback_metadata(
-                    title,
-                    release_year
-                )
-            )
+        self._save_cache()
+        return results

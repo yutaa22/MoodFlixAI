@@ -1,13 +1,13 @@
 """Movie ranking and scoring module for MoodFlix AI.
 
-This module computes weighted recommendation scores combining content similarity,
-genre match, popularity, and ratings. It also handles hard-filtering rules.
+Computes weighted recommendation scores combining calibrated text similarity,
+soft genre alignment, Bayesian rating, and log-scaled popularity.
 """
 
 import logging
-from typing import List, Dict, Any, Optional
-import pandas as pd
+from typing import List, Optional, Tuple
 import numpy as np
+import pandas as pd
 
 logger = logging.getLogger(__name__)
 
@@ -17,52 +17,32 @@ class MovieRanker:
 
     def __init__(
         self,
-        weight_genre: float = 0.30,
-        weight_rating: float = 0.25,
+        weight_genre: float = 0.28,
+        weight_rating: float = 0.27,
         weight_popularity: float = 0.15,
-        weight_similarity: float = 0.30
+        weight_similarity: float = 0.30,
     ) -> None:
-        """Initializes the ranker with weights for each component.
-
-        The sum of weights should ideally be 1.0.
-
-        Args:
-            weight_genre: Weight for genre matches.
-            weight_rating: Weight for user rating (vote average).
-            weight_popularity: Weight for movie popularity.
-            weight_similarity: Weight for text similarity score.
-        """
         self.w_genre = weight_genre
         self.w_rating = weight_rating
         self.w_popularity = weight_popularity
         self.w_similarity = weight_similarity
-        
-        # Verify weights sum roughly to 1.0
+
         total = self.w_genre + self.w_rating + self.w_popularity + self.w_similarity
         if not np.isclose(total, 1.0):
-            logger.warning(f"Recommendation score weights do not sum to 1.0 (Sum = {total}).")
+            logger.warning("Recommendation weights sum to %.3f instead of 1.0.", total)
 
     def calculate_genre_match_score(
         self,
         movie_genres: List[str],
-        requested_genres: List[str]
+        requested_genres: List[str],
     ) -> float:
-        """Calculates a soft match score between movie genres and user request.
-
-        Args:
-            movie_genres: The genres associated with the movie.
-            requested_genres: The genres requested by the user/planner.
-
-        Returns:
-            A score between 0.0 and 1.0 representing the proportion of matching genres.
-        """
+        """Compute soft overlap proportion between a movie's genres and requested genres."""
         if not requested_genres:
-            return 1.0  # No genre preference means all movies get max genre score
-            
-        # Clean both lists for comparison
-        req_clean = {g.strip().lower() for g in requested_genres}
-        mov_clean = {g.strip().lower() for g in movie_genres}
-        
+            return 1.0
+        req_clean = {g.strip().lower() for g in requested_genres if g}
+        if not req_clean:
+            return 1.0
+        mov_clean = {g.strip().lower() for g in movie_genres if g}
         matches = req_clean.intersection(mov_clean)
         return len(matches) / len(req_clean)
 
@@ -70,43 +50,53 @@ class MovieRanker:
         self,
         df: pd.DataFrame,
         language: Optional[str] = None,
-        min_rating: Optional[float] = None
+        min_rating: Optional[float] = None,
+        genres_filter: Optional[List[str]] = None,
+        year_range: Optional[Tuple[int, int]] = None,
+        max_runtime: Optional[int] = None,
+        min_votes: int = 10,
     ) -> pd.DataFrame:
-        """Applies hard filters (language, minimum rating) to the dataset.
-
-        Args:
-            df: The processed movie DataFrame.
-            language: Two-character language code (e.g. 'en', 'fr') or language name.
-            min_rating: Minimum acceptable IMDb / Vote Average rating.
-
-        Returns:
-            A filtered pandas DataFrame.
-        """
+        """Apply hard filters cleanly and preserve original row indices."""
         filtered_df = df.copy()
-        
-        # Filter by language if specified
+
+        # Filter out ultra-obscure zero/near-zero vote placeholders by default
+        if min_votes > 0 and "vote_count" in filtered_df.columns:
+            filtered_df = filtered_df[filtered_df["vote_count"] >= min_votes]
+
         if language:
             lang_clean = language.strip().lower()
-            if len(lang_clean) > 0:
-                logger.info(f"Filtering dataset by language: {lang_clean}")
-                
-                # Check both original_language (code) and parsed_languages (list of language codes/names)
-                # We do a flexible check
+            if lang_clean:
                 def lang_match(row: pd.Series) -> bool:
                     orig_lang = str(row.get("original_language", "")).lower()
-                    parsed_langs = [str(l).lower() for l in row.get("parsed_languages", [])]
-                    
-                    # Check match for code (e.g., 'en') or language lists
+                    parsed_langs = [str(l).lower() for l in (row.get("parsed_languages") or [])]
                     return (orig_lang == lang_clean) or (lang_clean in parsed_langs)
 
                 filtered_df = filtered_df[filtered_df.apply(lang_match, axis=1)]
-                
-        # Filter by rating if specified
+
         if min_rating is not None and min_rating > 0:
-            logger.info(f"Filtering dataset by minimum rating: {min_rating}")
-            filtered_df = filtered_df[filtered_df["vote_average"] >= min_rating]
-            
-        logger.info(f"Dataset size after hard filters: {filtered_df.shape[0]} rows")
+            filtered_df = filtered_df[filtered_df["vote_average"] >= float(min_rating)]
+
+        if genres_filter:
+            req_genres = {g.strip().lower() for g in genres_filter if g}
+            if req_genres:
+                filtered_df = filtered_df[
+                    filtered_df["parsed_genres"].apply(
+                        lambda gl: bool(req_genres.intersection({str(g).lower() for g in (gl or [])}))
+                    )
+                ]
+
+        if year_range and len(year_range) == 2 and "release_year" in filtered_df.columns:
+            y_min, y_max = int(year_range[0]), int(year_range[1])
+            filtered_df = filtered_df[
+                (filtered_df["release_year"] >= y_min) & (filtered_df["release_year"] <= y_max)
+            ]
+
+        if max_runtime is not None and int(max_runtime) > 0:
+            filtered_df = filtered_df[
+                (filtered_df["runtime"] <= int(max_runtime)) & (filtered_df["runtime"] > 0)
+            ]
+
+        logger.info("Dataset size after hard filters: %d rows", filtered_df.shape[0])
         return filtered_df
 
     def rank_movies(
@@ -114,49 +104,54 @@ class MovieRanker:
         df: pd.DataFrame,
         similarity_scores: np.ndarray,
         requested_genres: List[str],
-        top_n: int = 10
+        top_n: int = 10,
+        sort_by: str = "match",
     ) -> pd.DataFrame:
-        """Computes weighted recommendation score and ranks the top N movies.
-
-        Args:
-            df: Preprocessed (and filtered) DataFrame.
-            similarity_scores: Numpy array containing text similarity scores for all rows in df.
-            requested_genres: List of genres requested by the user.
-            top_n: Number of recommendations to return.
-
-        Returns:
-            A DataFrame containing the top N ranked movies with scores and justifications.
-        """
+        """Compute weighted recommendation score and rank top N movies."""
         if df.empty:
-            logger.warning("Empty dataframe provided to ranker.")
             return df
-            
-        # Ensure similarity_scores aligns with the filtered dataframe index
-        # When filtering, we keep indices, so we map alignment
-        df = df.copy()
-        
-        # Map similarity scores to the filtered dataframe
-        df["similarity_score"] = similarity_scores
-        
-        # 1. Compute Genre Match Score
-        df["genre_match_score"] = df["parsed_genres"].apply(
+
+        ranked = df.copy()
+        sim_arr = np.asarray(similarity_scores, dtype=float)
+        ranked["similarity_score"] = sim_arr
+
+        # Calibrate sparse TF-IDF cosine similarity relative to pool peak so top matches separate clearly
+        max_sim = float(np.max(sim_arr)) if len(sim_arr) > 0 else 0.0
+        if max_sim > 1e-6:
+            denom = max(max_sim, 0.22)
+            ranked["effective_similarity"] = np.clip(sim_arr / denom, 0.0, 1.0)
+        else:
+            ranked["effective_similarity"] = 0.0
+
+        ranked["genre_match_score"] = ranked["parsed_genres"].apply(
             lambda x: self.calculate_genre_match_score(x, requested_genres)
         )
-        
-        # 2. Compute Weighted Recommendation Score
-        # Formula: w_genre * genre_score + w_rating * normalized_rating + w_popularity * normalized_popularity + w_similarity * similarity_score
-        df["recommendation_score"] = (
-            self.w_genre * df["genre_match_score"] +
-            self.w_rating * df["normalized_vote"] +
-            self.w_popularity * df["normalized_popularity"] +
-            self.w_similarity * df["similarity_score"]
+
+        ranked["recommendation_score"] = (
+            self.w_genre * ranked["genre_match_score"]
+            + self.w_rating * ranked["normalized_vote"]
+            + self.w_popularity * ranked["normalized_popularity"]
+            + self.w_similarity * ranked["effective_similarity"]
         )
-        
-        # 3. Compute Recommendation Confidence Score (scaled to 100%)
-        df["confidence_score"] = (df["recommendation_score"] * 100).clip(0, 100).round(1)
-        
-        # Sort by recommendation score descending
-        ranked_df = df.sort_values(by="recommendation_score", ascending=False)
-        
-        # Return top N
-        return ranked_df.head(top_n)
+
+        ranked["confidence_score"] = (ranked["recommendation_score"] * 100).clip(0, 100).round(1)
+
+        if sort_by == "rating":
+            ranked = ranked.sort_values(
+                by=["vote_average", "weighted_rating", "recommendation_score"],
+                ascending=[False, False, False],
+            )
+        elif sort_by == "popularity":
+            ranked = ranked.sort_values(
+                by=["popularity", "recommendation_score"],
+                ascending=[False, False],
+            )
+        elif sort_by == "newest":
+            ranked = ranked.sort_values(
+                by=["release_year", "recommendation_score"],
+                ascending=[False, False],
+            )
+        else:
+            ranked = ranked.sort_values(by="recommendation_score", ascending=False)
+
+        return ranked.head(top_n)
