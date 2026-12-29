@@ -43,7 +43,10 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 @st.cache_resource(show_spinner="Loading the catalog…")
 def load_catalog():
-    """Load the movie table once per server process."""
+    """Load the movie table once per server process.
+
+    Artwork is resolved later by TMDB movie id and stored in the local cache.
+    """
     config.apply_runtime_secrets()
     movies_df, credits_df = MovieDatasetLoader().load_data()
     engine = AnalyticsEngine()
@@ -58,44 +61,29 @@ def query_value(name: str, default: str = "") -> str:
     return str(raw or default)
 
 
-def remember_art(client: TMDBApiClient, movies):
-    """Attach posters already stored in the local TMDB cache. No network."""
+def with_artwork(client: TMDBApiClient, movies):
+    """Attach TMDB poster and backdrop URLs. Missing art is fetched once and cached."""
+    pending = [movie for movie in movies if movie]
+    if not pending:
+        return []
+    if client.missing_artwork_ids(pending):
+        with st.spinner("Loading posters…"):
+            artwork = client.ensure_artwork(pending)
+    else:
+        artwork = client.ensure_artwork(pending)
+
     painted = []
-    for movie in movies:
-        if not movie:
-            continue
+    for movie in pending:
         item = dict(movie)
-        year = str(item["year"]) if item.get("year") else ""
-        cache_key = f"{item['title'].lower().strip()}_{year}"
-        cached = client.cache.get(cache_key) or {}
-        poster = str(cached.get("poster_url") or "")
-        backdrop = str(cached.get("backdrop_url") or "")
-        if not poster:
-            poster = client.get_local_poster_uri(item["title"], year or None)
-        item["poster_url"] = poster
-        item["backdrop_url"] = backdrop
-        trailer = str(cached.get("trailer_url") or "")
-        if "youtube.com/watch" in trailer or "youtu.be/" in trailer:
-            item["trailer_url"] = trailer
+        meta = artwork.get(int(item["id"]), {})
+        poster = str(meta.get("poster_url") or "")
+        backdrop = str(meta.get("backdrop_url") or "")
+        if poster:
+            item["poster_url"] = poster
+        if backdrop:
+            item["backdrop_url"] = backdrop
         painted.append(item)
     return painted
-
-
-def paint_one(client: TMDBApiClient, movie):
-    """Paint one title, and fetch its artwork when a TMDB key is configured."""
-    if not movie:
-        return None
-    item = remember_art(client, [movie])[0]
-    if item.get("poster_url") or not client._has_valid_key():
-        return item
-    year = str(item["year"]) if item.get("year") else None
-    meta = client.fetch_movie_metadata(item["title"], year)
-    item["poster_url"] = str(meta.get("poster_url") or "")
-    item["backdrop_url"] = str(meta.get("backdrop_url") or "")
-    trailer = str(meta.get("trailer_url") or "")
-    if trailer:
-        item["trailer_url"] = trailer
-    return item
 
 
 try:
@@ -143,17 +131,24 @@ def show_footer():
 
 
 if view == "home":
-    featured = paint_one(tmdb, catalog.featured())
-    st.markdown(hero_html(featured), unsafe_allow_html=True)
+    featured = catalog.featured()
     blocks = [
         ("Top rated", catalog.top_rated(), browse_href(sort="rating")),
         ("Popular now", catalog.popular(), browse_href(sort="popular")),
     ]
     for genre in HOME_GENRES:
         blocks.append((genre, catalog.by_genre(genre), browse_href(genre=genre)))
+    flat = [featured]
+    for _title, movies, _href in blocks:
+        flat.extend(movies)
+    painted = {int(movie["id"]): movie for movie in with_artwork(tmdb, flat)}
+    featured = painted.get(int(featured["id"]), featured)
+    st.markdown(hero_html(featured), unsafe_allow_html=True)
     html_rows = []
     for title, movies, href in blocks:
-        html_rows.append(rail_html(title, remember_art(tmdb, movies), href))
+        html_rows.append(
+            rail_html(title, [painted.get(int(movie["id"]), movie) for movie in movies], href)
+        )
     st.markdown("".join(html_rows), unsafe_allow_html=True)
     show_footer()
 
@@ -176,7 +171,7 @@ elif view == "browse":
     if not movies:
         st.markdown('<div class="empty">Nothing in this shelf yet.</div>', unsafe_allow_html=True)
     else:
-        st.markdown(grid_html(remember_art(tmdb, movies)), unsafe_allow_html=True)
+        st.markdown(grid_html(with_artwork(tmdb, movies)), unsafe_allow_html=True)
         pages = max(1, (total + 23) // 24)
         prev_link = browse_href(genre, sort, page - 1) if page > 1 else ""
         next_link = browse_href(genre, sort, page + 1) if page < pages else ""
@@ -197,9 +192,12 @@ elif view == "search":
             unsafe_allow_html=True,
         )
     else:
-        titles = remember_art(tmdb, catalog.search_titles(text))
+        titles = catalog.search_titles(text)
         plan = planner._heuristic_parse(text)
-        picks = remember_art(tmdb, catalog.recommend(plan, text, limit=12))
+        picks = catalog.recommend(plan, text, limit=12)
+        painted = {int(movie["id"]): movie for movie in with_artwork(tmdb, titles + picks)}
+        titles = [painted.get(int(movie["id"]), movie) for movie in titles]
+        picks = [painted.get(int(movie["id"]), movie) for movie in picks]
         if titles:
             st.markdown(rail_html("Matching titles", titles), unsafe_allow_html=True)
         mood = str(plan.get("mood") or "").strip()
@@ -223,7 +221,8 @@ elif view == "movie":
         selected_id = int(movie_id)
     except ValueError:
         selected_id = -1
-    movie = paint_one(tmdb, catalog.by_id(selected_id))
+    found = catalog.by_id(selected_id)
+    movie = with_artwork(tmdb, [found])[0] if found else None
     if not movie:
         st.markdown('<div class="empty">That title is not in the catalog.</div>', unsafe_allow_html=True)
         st.markdown('<a class="cta ghost" href="?">Back home</a>', unsafe_allow_html=True)
@@ -243,13 +242,13 @@ elif view == "movie":
             elif st.button("Add to My List", use_container_width=True):
                 st.session_state.my_list.append(movie["id"])
                 st.rerun()
-        similar = remember_art(tmdb, catalog.similar(movie["title"]))
+        similar = with_artwork(tmdb, catalog.similar(movie["title"]))
         if similar:
             st.markdown(rail_html("More like this", similar), unsafe_allow_html=True)
     show_footer()
 
 else:
-    saved = remember_art(tmdb, catalog.by_ids(st.session_state.my_list))
+    saved = with_artwork(tmdb, catalog.by_ids(st.session_state.my_list))
     st.markdown('<div class="page-head"><h2>My List</h2></div>', unsafe_allow_html=True)
     if not saved:
         st.markdown(

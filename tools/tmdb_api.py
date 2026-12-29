@@ -253,6 +253,92 @@ class TMDBApiClient:
                 fallback["local_poster_uri"] = local_poster_uri
             return fallback
 
+    def _cached_artwork(self, movie_id: int) -> Optional[Dict[str, Any]]:
+        cached = self.cache.get(f"id:{int(movie_id)}")
+        if isinstance(cached, dict) and cached.get("api_source") == "tmdb":
+            return cached
+        return None
+
+    def missing_artwork_ids(self, movies: List[Dict[str, Any]]) -> List[int]:
+        """Ids on this page that do not yet have a cached TMDB poster lookup."""
+        missing: List[int] = []
+        seen: set[int] = set()
+        for movie in movies:
+            try:
+                movie_id = int(movie.get("id"))
+            except (TypeError, ValueError):
+                continue
+            if movie_id in seen:
+                continue
+            seen.add(movie_id)
+            if self._cached_artwork(movie_id) is None:
+                missing.append(movie_id)
+        return missing
+
+    def ensure_artwork(
+        self,
+        movies: List[Dict[str, Any]],
+        max_workers: int = 8,
+    ) -> Dict[int, Dict[str, Any]]:
+        """Resolve poster and backdrop URLs for known TMDB ids, using the disk cache."""
+        resolved: Dict[int, Dict[str, Any]] = {}
+        missing = self.missing_artwork_ids(movies)
+        for movie in movies:
+            try:
+                movie_id = int(movie.get("id"))
+            except (TypeError, ValueError):
+                continue
+            cached = self._cached_artwork(movie_id)
+            if cached is not None:
+                resolved[movie_id] = cached
+
+        if not missing or not self._has_valid_key():
+            return resolved
+
+        def fetch_one(movie_id: int) -> Tuple[int, Dict[str, Any]]:
+            try:
+                response = requests.get(
+                    f"{self.base_url}/movie/{movie_id}",
+                    params={"api_key": self.api_key, "language": "en-US"},
+                    timeout=8,
+                    headers={"User-Agent": "MoodFlix/1.0"},
+                )
+                if response.status_code == 429:
+                    response = requests.get(
+                        f"{self.base_url}/movie/{movie_id}",
+                        params={"api_key": self.api_key, "language": "en-US"},
+                        timeout=8,
+                        headers={"User-Agent": "MoodFlix/1.0"},
+                    )
+                if response.status_code == 404:
+                    return movie_id, {
+                        "poster_url": "",
+                        "backdrop_url": "",
+                        "api_source": "tmdb",
+                    }
+                response.raise_for_status()
+                details = response.json()
+                poster_path = details.get("poster_path") or ""
+                backdrop_path = details.get("backdrop_path") or ""
+                return movie_id, {
+                    "poster_url": f"https://image.tmdb.org/t/p/w342{poster_path}" if poster_path else "",
+                    "backdrop_url": f"https://image.tmdb.org/t/p/w780{backdrop_path}" if backdrop_path else "",
+                    "api_source": "tmdb",
+                }
+            except Exception as exc:
+                logger.warning("Poster lookup failed for movie %s: %s", movie_id, exc.__class__.__name__)
+                return movie_id, {}
+
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(missing))) as executor:
+            for movie_id, meta in executor.map(fetch_one, missing):
+                if meta.get("api_source") == "tmdb":
+                    with self._lock:
+                        self.cache[f"id:{movie_id}"] = meta
+                    resolved[movie_id] = meta
+
+        self._save_cache()
+        return resolved
+
     def fetch_batch_metadata(
         self,
         items: List[Tuple[str, Optional[str]]],
