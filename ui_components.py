@@ -454,7 +454,7 @@ def poster_html(movie: Dict[str, Any]) -> str:
     sub = html.escape(str(year) if year else genre)
     return clean_html(
         f"""
-<a class="tile" href="{movie_href(int(movie['id']))}">
+<a class="tile" href="{movie_href(int(movie['id']))}" target="_self">
   <div class="poster">
     <span class="badge-score">{score}</span>
     {art}
@@ -469,7 +469,7 @@ def poster_html(movie: Dict[str, Any]) -> str:
 def rail_html(title: str, movies: Sequence[Dict[str, Any]], see_all: Optional[str] = None) -> str:
     if not movies:
         return ""
-    link = f'<a href="{html.escape(see_all, quote=True)}">See all</a>' if see_all else ""
+    link = f'<a href="{html.escape(see_all, quote=True)}" target="_self">See all</a>' if see_all else ""
     cards = "".join(poster_html(movie) for movie in movies)
     return clean_html(
         f"""
@@ -489,11 +489,11 @@ def nav_html(active: str) -> str:
     links = []
     for key, label, href in items:
         cls = "active" if key == active else ""
-        links.append(f'<a class="{cls}" href="{href}">{label}</a>')
+        links.append(f'<a class="{cls}" href="{href}" target="_self">{label}</a>')
     return clean_html(
         f"""
 <div class="brand-row">
-  <a class="wordmark" href="?">MOOD<span>FLIX</span></a>
+  <a class="wordmark" href="?" target="_self">MOOD<span>FLIX</span></a>
   <nav class="nav-links">{''.join(links)}</nav>
 </div>
 """
@@ -534,7 +534,7 @@ def hero_html(movie: Dict[str, Any]) -> str:
     <p class="synopsis">{overview}</p>
     <div class="cta-row">
       <a class="cta primary" href="{html.escape(trailer_href(movie), quote=True)}" target="_blank" rel="noopener">Watch trailer</a>
-      <a class="cta ghost" href="{movie_href(int(movie['id']))}">More details</a>
+      <a class="cta ghost" href="{movie_href(int(movie['id']))}" target="_self">More details</a>
     </div>
   </div>
 </section>
@@ -543,11 +543,11 @@ def hero_html(movie: Dict[str, Any]) -> str:
 
 
 def chips_html(genres: Sequence[str], active: str, sort: str) -> str:
-    chips = [f'<a class="{"" if active else "active"}" href="{browse_href(sort=sort)}">All</a>']
+    chips = [f'<a class="{"" if active else "active"}" href="{browse_href(sort=sort)}" target="_self">All</a>']
     for genre in genres:
         cls = "active" if genre == active else ""
         chips.append(
-            f'<a class="{cls}" href="{html.escape(browse_href(genre, sort), quote=True)}">{html.escape(genre)}</a>'
+            f'<a class="{cls}" href="{html.escape(browse_href(genre, sort), quote=True)}" target="_self">{html.escape(genre)}</a>'
         )
     return f'<div class="chips">{"".join(chips)}</div>'
 
@@ -558,7 +558,7 @@ def sort_chips_html(active_sort: str, genre: str) -> str:
     for key, label in options:
         cls = "active" if key == active_sort else ""
         chips.append(
-            f'<a class="{cls}" href="{html.escape(browse_href(genre, key), quote=True)}">{label}</a>'
+            f'<a class="{cls}" href="{html.escape(browse_href(genre, key), quote=True)}" target="_self">{label}</a>'
         )
     return f'<div class="chips">{"".join(chips)}</div>'
 

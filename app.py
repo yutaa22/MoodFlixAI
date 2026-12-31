@@ -175,8 +175,8 @@ elif view == "browse":
         pages = max(1, (total + 23) // 24)
         prev_link = browse_href(genre, sort, page - 1) if page > 1 else ""
         next_link = browse_href(genre, sort, page + 1) if page < pages else ""
-        prev_html = f'<a href="{html.escape(prev_link, quote=True)}">Previous</a>' if prev_link else "<span></span>"
-        next_html = f'<a href="{html.escape(next_link, quote=True)}">Next</a>' if next_link else "<span></span>"
+        prev_html = f'<a href="{html.escape(prev_link, quote=True)}" target="_self">Previous</a>' if prev_link else "<span></span>"
+        next_html = f'<a href="{html.escape(next_link, quote=True)}" target="_self">Next</a>' if next_link else "<span></span>"
         st.markdown(
             f'<div class="pager">{prev_html}<span>{page} / {pages}</span>{next_html}</div>',
             unsafe_allow_html=True,
@@ -225,7 +225,7 @@ elif view == "movie":
     movie = with_artwork(tmdb, [found])[0] if found else None
     if not movie:
         st.markdown('<div class="empty">That title is not in the catalog.</div>', unsafe_allow_html=True)
-        st.markdown('<a class="cta ghost" href="?">Back home</a>', unsafe_allow_html=True)
+        st.markdown('<a class="cta ghost" href="?" target="_self">Back home</a>', unsafe_allow_html=True)
     else:
         st.markdown(detail_html(movie), unsafe_allow_html=True)
         saved = movie["id"] in st.session_state.my_list
